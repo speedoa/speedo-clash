@@ -1,0 +1,23 @@
+services:
+  speedo-clash:
+    image: speedoa/speedo-clash:latest
+    # 本地构建时改用下面这行，并注释掉 image：
+    # build: .
+    container_name: speedo-clash
+    restart: unless-stopped
+    ports:
+      # 宿主机端口，默认 18090；被占时在同目录 .env 里写 PANEL_PORT=别的端口
+      - "${PANEL_PORT:-18090}:18090"
+    environment:
+      # OpenClash / Mihomo 控制器地址：路由器 IP + external-controller 端口
+      MIHOMO_URL: "http://192.168.1.1:9090"
+      # OpenClash 里设置的 secret，没有就留空
+      MIHOMO_SECRET: ""
+      # 面板登录密码不用填：首次在局域网打开面板时在页面上设置。
+      # 也可以取消下面一行的注释用环境变量设密码（优先于页面设置）：
+      # PANEL_PASSWORD: "请改成你的强密码"
+      # 面板只经你自己的 HTTPS 反向代理访问时才取消下一行注释（见 README）；
+      # 直连暴露时千万别开，转发头可被伪造绕过登录限速。
+      # TRUST_PROXY: "1"
+    volumes:
+      - ./data:/data
