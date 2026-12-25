@@ -14,8 +14,8 @@ SETUP_PID="" PROXY_PID=""
 PASS=0 FAIL=0
 ok(){ if [ "$1" = "$2" ]; then PASS=$((PASS+1)); echo "PASS $3"; else FAIL=$((FAIL+1)); echo "FAIL $3 (got=$1 want=$2)"; fi }
 contains(){ case "$1" in *"$2"*) PASS=$((PASS+1)); echo "PASS $3";; *) FAIL=$((FAIL+1)); echo "FAIL $3 (missing: $2)";; esac }
-# 登录现在要验证码，curl 读不了图：已登录路径用数据目录里的 session.key
-# 按服务端同样的签名方式伪造会话 cookie（测试夹具，不是产品后门）。
+# write_jar：按服务端同样的签名方式造会话 cookie（测试夹具，不是产品后门），
+# 用于改密后旧会话失效等需要指定密码版本号的场景；普通登录走真实接口。
 write_jar(){ python3 - "$1" "$2" "${3:-0}" <<'PYEOF'
 import hashlib, hmac, sys, time
 data, jar, ver = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -45,41 +45,24 @@ sleep 1
 B=http://127.0.0.1:$PANEL_PORT
 H='-H X-Speedo-Clash:1'
 
-ok "$(curl -s $B/health)" '{"status": "ok", "version": "0.1.5"}' "health"
+ok "$(curl -s $B/health)" '{"status": "ok", "version": "0.1.6"}' "health"
 ok "$(curl -s -o /dev/null -w %{http_code} $B/api/proxies)" 401 "unauth proxies 401"
 ok "$(curl -s -o /dev/null -w %{http_code} $B/api/connections)" 401 "unauth connections 401"
 ok "$(curl -s -o /dev/null -w %{http_code} -X POST $H -d '{"all":true}' $B/api/connections/close)" 401 "unauth close connections 401"
 ok "$(curl -s -o /dev/null -w %{http_code} -X POST -d '{"password":"test-pass"}' $B/api/login)" 403 "login without CSRF header 403"
-# 验证码接口：SVG 笔画绘制（无 <text>）、no-store、HttpOnly cookie
-CAP_HDRS=$(curl -s -c $JAR -D - $B/api/captcha -o $DATA/captcha.svg)
-contains "$CAP_HDRS" 'Content-Type: image/svg+xml' "captcha svg content type"
-contains "$CAP_HDRS" 'Cache-Control: no-store' "captcha no-store"
-contains "$CAP_HDRS" 'sc_captcha=' "captcha cookie set"
-contains "$CAP_HDRS" 'HttpOnly' "captcha cookie httponly"
-contains "$(cat $DATA/captcha.svg)" '<svg' "captcha is svg"
-case "$(cat $DATA/captcha.svg)" in *'<text'*) FAIL=$((FAIL+1)); echo "FAIL captcha uses text element";; *) PASS=$((PASS+1)); echo "PASS captcha no text element";; esac
-# 无验证码 / 错验证码（0000 不在字符集里必错）都被拒，且不计密码限速
-ok "$(curl -s -o /dev/null -w %{http_code} -X POST $H -d '{"password":"test-pass"}' $B/api/login)" 400 "login without captcha 400"
-contains "$(curl -s -X POST $H -d '{"password":"test-pass"}' $B/api/login)" '验证码不正确或已过期' "login without captcha message"
-ok "$(curl -s -b $JAR -o /dev/null -w %{http_code} -X POST $H -d '{"password":"test-pass","captcha":"0000"}' $B/api/login)" 400 "login wrong captcha 400"
-ok "$(curl -s -b $JAR -o /dev/null -w %{http_code} -X POST $H -d '{"password":"test-pass","captcha":"0000"}' $B/api/login)" 400 "captcha one-time use"
-for i in 1 2 3 4 5 6; do
-  curl -s -c $JAR -o /dev/null $B/api/captcha
-  CODE=$(curl -s -b $JAR -o /dev/null -w %{http_code} -X POST $H -d '{"password":"wrong","captcha":"0000"}' $B/api/login)
-done
-ok "$CODE" 400 "wrong captcha not rate limited"
-write_jar $DATA $JAR
+# 登录只验密码、无验证码：错密码 401，对密码 200 并下发会话 cookie
+ok "$(curl -s -o /dev/null -w %{http_code} -X POST $H -d '{"password":"wrong"}' $B/api/login)" 401 "login wrong password 401"
+ok "$(curl -s -c $JAR -o /dev/null -w %{http_code} -X POST $H -d '{"password":"test-pass"}' $B/api/login)" 200 "login correct password 200"
+contains "$(curl -s -b $JAR $B/api/proxies)" '🚀 节点选择' "proxies after real login"
+ok "$(curl -s -b $JAR -o /dev/null -w %{http_code} $B/api/captcha)" 404 "captcha endpoint gone 404"
 contains "$(curl -s $B/)" 'class="authcard"' "login page auth card"
 contains "$(curl -s $B/)" 'data-eye="pw"' "login page eye toggle"
-contains "$(curl -s $B/)" 'id="captcha"' "login page captcha input"
-contains "$(curl -s $B/)" 'id="captcha-img"' "login page captcha image"
-contains "$(curl -s $B/)" '点击验证码图片刷新' "login page captcha refresh hint"
-contains "$(curl -s $B/)" 'refreshCaptcha' "login captcha refresh logic"
+case "$(curl -s $B/)" in *captcha*|*验证码*) FAIL=$((FAIL+1)); echo "FAIL login page still has captcha";; *) PASS=$((PASS+1)); echo "PASS login page no captcha";; esac
 contains "$(curl -s $B/)" '展开全部（共 ' "audit expand button text"
 contains "$(curl -s $B/)" 'auditItems.slice(0,5)' "audit default 5"
 contains "$(curl -s $B/)" 'auditItems.slice(0,50)' "audit expanded 50"
 contains "$(curl -s $B/)" 'OpenClash 节点管理 · 请登录' "login page subtitle"
-contains "$(curl -s $B/)" 'Speedo Clash v0.1.5 · 作者 Speedo' "login page version footer"
+contains "$(curl -s $B/)" 'Speedo Clash v0.1.6 · 作者 Speedo' "login page version footer"
 contains "$(curl -s $B/)" 'class="bg bg1 on"' "login gradient scene 1"
 contains "$(curl -s $B/)" 'class="bg bg4"' "login gradient scene 4"
 contains "$(curl -s $B/)" 'class="orb"' "login floating orbs"
@@ -92,8 +75,8 @@ contains "$(curl -s $B/)" 'OpenClash / Mihomo 节点管理面板' "about card de
 contains "$(curl -s $B/)" 'cardtitle">关于' "about card title"
 contains "$(curl -s $B/)" 'cardtitle">运行模式' "mode card title own line"
 # TRUST_PROXY 关（默认）：X-Forwarded-Proto=https 也不加 Secure，局域网 HTTP 照常
-HDRS=$(curl -s -D - -o /dev/null -H 'X-Forwarded-Proto: https' $B/api/captcha)
-case "$HDRS" in *Secure*) FAIL=$((FAIL+1)); echo "FAIL cookie Secure without trust proxy";; *"sc_captcha="*) PASS=$((PASS+1)); echo "PASS cookie no Secure without trust proxy";; *) FAIL=$((FAIL+1)); echo "FAIL cookie missing without trust proxy";; esac
+HDRS=$(curl -s -D - -o /dev/null -X POST $H -H 'X-Forwarded-Proto: https' -d '{"password":"test-pass"}' $B/api/login)
+case "$HDRS" in *Secure*) FAIL=$((FAIL+1)); echo "FAIL cookie Secure without trust proxy";; *"sc_session="*) PASS=$((PASS+1)); echo "PASS cookie no Secure without trust proxy";; *) FAIL=$((FAIL+1)); echo "FAIL cookie missing without trust proxy";; esac
 ok "$(curl -s -o /dev/null -w %{http_code} -X POST $H -d '{"password":"another-pass","confirm_password":"another-pass"}' $B/api/setup)" 409 "setup closed when env password set"
 ok "$(curl -s -o /dev/null -w %{http_code} -X POST $H -d '{"current_password":"test-pass","new_password":"new-pass-123","confirm_password":"new-pass-123"}' $B/api/password)" 401 "change password unauth 401"
 ok "$(curl -s -b $JAR -o /dev/null -w %{http_code} -X POST -d '{"current_password":"test-pass","new_password":"new-pass-123","confirm_password":"new-pass-123"}' $B/api/password)" 403 "change password without CSRF header 403"
@@ -199,10 +182,9 @@ sleep 1
 S=http://127.0.0.1:$SETUP_PORT
 contains "$(curl -s $S/)" 'SETUP_REQUIRED=true' "setup mode page flag"
 contains "$(curl -s $S/)" '首次使用，先设置面板密码' "setup page shown"
-ok "$(curl -s $S/health)" '{"status": "ok", "version": "0.1.5"}' "setup mode health ok"
+ok "$(curl -s $S/health)" '{"status": "ok", "version": "0.1.6"}' "setup mode health ok"
 ok "$(curl -s -o /dev/null -w %{http_code} $S/api/proxies)" 401 "setup mode proxies 401"
 ok "$(curl -s -o /dev/null -w %{http_code} -X POST $H -d '{"password":"whatever1"}' $S/api/login)" 401 "setup mode login 401"
-ok "$(curl -s -o /dev/null -w %{http_code} $S/api/captcha)" 401 "setup mode captcha 401"
 ok "$(curl -s -o /dev/null -w %{http_code} -X POST $H -d '{"password":"short","confirm_password":"short"}' $S/api/setup)" 400 "setup short password 400"
 ok "$(curl -s -o /dev/null -w %{http_code} -X POST $H -d '{"password":"long-enough-1","confirm_password":"long-enough-2"}' $S/api/setup)" 400 "setup mismatch 400"
 ok "$(curl -s -o /dev/null -w %{http_code} -X POST $H -H 'X-Forwarded-For: 203.0.113.9' -d '{"password":"setup-pass-123","confirm_password":"setup-pass-123"}' $S/api/setup)" 403 "setup via proxy header 403"
@@ -211,8 +193,8 @@ ok "$(curl -s -o /dev/null -w %{http_code} -X POST $H -d '{"password":"second-pa
 contains "$(curl -s $S/)" 'SETUP_REQUIRED=false' "setup flag off after setup"
 ok "$(stat -c %a $DATA2/password.hash)" 600 "password hash perms 600"
 case "$(cat $DATA2/password.hash)" in *setup-pass-123*) FAIL=$((FAIL+1)); echo "FAIL plaintext in hash file";; *) PASS=$((PASS+1)); echo "PASS no plaintext in hash file";; esac
-ok "$(curl -s -o /dev/null -w %{http_code} -X POST $H -d '{"password":"setup-pass-123"}' $S/api/login)" 400 "login blocked by captcha after setup"
-write_jar $DATA2 $JAR2
+ok "$(curl -s -o /dev/null -w %{http_code} -X POST $H -d '{"password":"wrong-pass"}' $S/api/login)" 401 "login wrong password after setup 401"
+ok "$(curl -s -c $JAR2 -o /dev/null -w %{http_code} -X POST $H -d '{"password":"setup-pass-123"}' $S/api/login)" 200 "login after setup 200"
 contains "$(curl -s -b $JAR2 $S/api/proxies)" '🚀 节点选择' "proxies after setup login"
 contains "$(curl -s -b $JAR2 $S/api/settings)" '"password_source": "file"' "settings password_source file"
 # 修改密码：校验/成功/旧会话失效/当前会话保留/新旧密码登录
@@ -229,7 +211,7 @@ contains "$(cat $DATA2/password.hash)" 'version=1' "password version bumped"
 case "$(cat $DATA2/password.hash)" in *changed-pass-1*) FAIL=$((FAIL+1)); echo "FAIL plaintext new password in hash file";; *) PASS=$((PASS+1)); echo "PASS no plaintext new password in hash file";; esac
 contains "$(cat $DATA2/audit.log)" '"action": "password-change"' "audit log password change"
 case "$(cat $DATA2/audit.log)" in *changed-pass-1*|*setup-pass-123*) FAIL=$((FAIL+1)); echo "FAIL audit leaked password";; *) PASS=$((PASS+1)); echo "PASS audit no password";; esac
-# 登录要验证码没法用 curl 验密码，改直接验哈希文件：新密码对、旧密码不对
+# 直接验哈希文件：新密码对、旧密码不对（真实登录在重启后一并验）
 python3 - "$DATA2/password.hash" <<'PYEOF'
 import hashlib, hmac, sys
 line = open(sys.argv[1]).read().splitlines()[0]
@@ -250,23 +232,30 @@ env -u PANEL_PASSWORD MIHOMO_URL=http://127.0.0.1:$MOCK_PORT \
 sleep 1
 write_jar $DATA2 $JAR2 1
 contains "$(curl -s -b $JAR2 $S/api/proxies)" '🚀 节点选择' "session survives restart"
+ok "$(curl -s -o /dev/null -w %{http_code} -X POST $H -d '{"password":"setup-pass-123"}' $S/api/login)" 401 "login old password rejected after change"
+ok "$(curl -s -c $JAR2 -o /dev/null -w %{http_code} -X POST $H -d '{"password":"changed-pass-1"}' $S/api/login)" 200 "login new password ok after change"
 for i in 1 2 3 4 5; do
   curl -s -o /dev/null -b $JAR2 -X POST $H -d '{"current_password":"wrong-pass","new_password":"another-pass-1","confirm_password":"another-pass-1"}' $S/api/password
 done
 ok "$(curl -s -b $JAR2 -o /dev/null -w %{http_code} -X POST $H -d '{"current_password":"wrong-pass","new_password":"another-pass-1","confirm_password":"another-pass-1"}' $S/api/password)" 429 "change password wrong current rate limited"
 kill $SETUP_PID 2>/dev/null; SETUP_PID=""
 # TRUST_PROXY 开：限速按 X-Forwarded-For 首个 IP，HTTPS 时 cookie 带 Secure。
-# 登录要验证码，限速改用改密码的当前密码校验来触发（同样计入限速）。
 seed_password $DATA3 test-pass
 env -u PANEL_PASSWORD TRUST_PROXY=1 MIHOMO_URL=http://127.0.0.1:$MOCK_PORT \
   MIHOMO_SECRET=test-secret PORT=$PROXY_PORT DATA_DIR=$DATA3 \
   python3 server.py & PROXY_PID=$!
 sleep 1
 P=http://127.0.0.1:$PROXY_PORT
-HDRS=$(curl -s -D - -o /dev/null -H 'X-Forwarded-For: 203.0.113.10' -H 'X-Forwarded-Proto: https' $P/api/captcha)
-case "$HDRS" in *"sc_captcha="*"; Secure"*) PASS=$((PASS+1)); echo "PASS captcha cookie Secure behind https proxy";; *) FAIL=$((FAIL+1)); echo "FAIL captcha cookie Secure behind https proxy";; esac
-HDRS=$(curl -s -D - -o /dev/null -H 'X-Forwarded-For: 203.0.113.10' -H 'X-Forwarded-Proto: http' $P/api/captcha)
-case "$HDRS" in *Secure*) FAIL=$((FAIL+1)); echo "FAIL cookie Secure on http proto";; *"sc_captcha="*) PASS=$((PASS+1)); echo "PASS cookie no Secure on http proto";; *) FAIL=$((FAIL+1)); echo "FAIL cookie missing on http proto";; esac
+HDRS=$(curl -s -D - -o /dev/null -X POST $H -H 'X-Forwarded-For: 203.0.113.10' -H 'X-Forwarded-Proto: https' -d '{"password":"test-pass"}' $P/api/login)
+case "$HDRS" in *"sc_session="*"; Secure"*) PASS=$((PASS+1)); echo "PASS session cookie Secure behind https proxy";; *) FAIL=$((FAIL+1)); echo "FAIL session cookie Secure behind https proxy";; esac
+HDRS=$(curl -s -D - -o /dev/null -X POST $H -H 'X-Forwarded-For: 203.0.113.10' -H 'X-Forwarded-Proto: http' -d '{"password":"test-pass"}' $P/api/login)
+case "$HDRS" in *Secure*) FAIL=$((FAIL+1)); echo "FAIL cookie Secure on http proto";; *"sc_session="*) PASS=$((PASS+1)); echo "PASS cookie no Secure on http proto";; *) FAIL=$((FAIL+1)); echo "FAIL cookie missing on http proto";; esac
+# 登录失败锁定按 XFF：同一 IP 错 5 次后对密码也 429，换 IP 不受影响
+for i in 1 2 3 4 5; do
+  curl -s -o /dev/null -X POST $H -H 'X-Forwarded-For: 198.51.100.7' -d '{"password":"wrong"}' $P/api/login
+done
+ok "$(curl -s -o /dev/null -w %{http_code} -X POST $H -H 'X-Forwarded-For: 198.51.100.7' -d '{"password":"test-pass"}' $P/api/login)" 429 "login locked after 5 fails"
+ok "$(curl -s -o /dev/null -w %{http_code} -X POST $H -H 'X-Forwarded-For: 198.51.100.8' -d '{"password":"test-pass"}' $P/api/login)" 200 "login other IP not locked"
 write_jar $DATA3 $JAR3
 HDRS=$(curl -s -b $JAR3 -D - -o /dev/null -X POST $H -H 'X-Forwarded-Proto: https' -d '{}' $P/api/logout)
 case "$HDRS" in *"Max-Age=0"*"; Secure"*) PASS=$((PASS+1)); echo "PASS logout cookie mirrors Secure";; *) FAIL=$((FAIL+1)); echo "FAIL logout cookie mirrors Secure";; esac
@@ -304,25 +293,12 @@ done
 ok "$(curl -s -o /dev/null -w %{http_code} -b $JAR5 -X POST $H -H 'X-Forwarded-For: 198.51.100.99' -d '{"current_password":"wrong","new_password":"another-pass-1","confirm_password":"another-pass-1"}' $P/api/password)" 429 "XFF ignored for limiting without trust proxy"
 kill $PROXY_PID 2>/dev/null; PROXY_PID=""
 rm -rf $DATA5 $JAR5
-# 模块级单元测试：验证码正确/错误/一次性/过期、日志截断 500 行、audit_recent 上限 50
+# 模块级单元测试：日志截断 500 行、audit_recent 上限 50
 UNITDATA=$(mktemp -d)
 DATA_DIR=$UNITDATA PANEL_PASSWORD=unit-pass python3 - <<'PYEOF'
 import os, sys, time
 sys.path.insert(0, os.getcwd())
 import server
-token, svg = server.captcha_issue("10.0.0.1")
-assert token and "<svg" in svg and "<text" not in svg, svg[:200]
-assert not server.captcha_verify(token, "0000")      # 错码不过
-assert not server.captcha_verify(token, "0000")      # 一次性：用过即失效
-server._captchas["tok-ok"] = (server._captcha_hash("AB23"), time.time() + 60)
-assert server.captcha_verify("tok-ok", "ab23")       # 正确码（不分大小写）
-server._captchas["tok-exp"] = (server._captcha_hash("AB23"), time.time() - 1)
-assert not server.captcha_verify("tok-exp", "AB23")  # 过期不过
-assert not server.captcha_verify("", "AB23")         # 缺失不过
-assert not server.captcha_verify("nope", "AB23")     # 未知 token 不过
-for i in range(30):
-    assert server.captcha_issue("10.0.0.2")[0]
-assert server.captcha_issue("10.0.0.2")[0] is None   # 同 IP 刷太快被限
 for i in range(510):
     server.audit("switch", group="g", node=str(i))
 lines = open(os.path.join(server.DATA_DIR, "audit.log")).readlines()
@@ -331,7 +307,7 @@ recent = server.audit_recent()
 assert len(recent) == 50 and recent[0]["node"] == "509", recent[:1]
 print("unit assertions ok")
 PYEOF
-ok "$?" 0 "captcha verify + audit truncation unit"
+ok "$?" 0 "audit truncation unit"
 rm -rf $UNITDATA
 # 控制器连不上时 overview 给明确错误而非空白
 kill $MOCK_PID 2>/dev/null; sleep 0.5

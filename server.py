@@ -15,8 +15,8 @@
   自己可信的反代访问时才开）才用 X-Forwarded-For 首个 IP 做登录限速/
   审计，并按 X-Forwarded-Proto=https 给会话 cookie 加 Secure。
   首次设置不受 TRUST_PROXY 影响，带代理头一律拒绝。
-- 登录页带自生成验证码（4 位、笔画绘制 SVG、5 分钟过期、一次性），
-  验证码错误不计入密码失败限速；首次设置页只允许局域网，不加验证码。
+- 登录只验密码、无验证码，靠强密码 + 失败锁定（5 次锁 5 分钟）；
+  公网暴露必须走 HTTPS 反代（建议反代层再加一层认证）或组网工具。
 - 修改密码（设置页，仅页面设置的密码；env 密码须改环境变量）：校验
   当前密码（失败计入登录限速），新哈希原子替换写入；密码版本号随
   改密递增并写进会话签名，改密前的其他会话全部失效，当前会话换发
@@ -27,7 +27,6 @@ import hmac
 import ipaddress
 import json
 import os
-import random
 import re
 import secrets
 import threading
@@ -37,7 +36,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.1.5"
+VERSION = "0.1.6"
 MIHOMO_URL = os.environ.get("MIHOMO_URL", "http://127.0.0.1:9090").rstrip("/")
 MIHOMO_SECRET = os.environ.get("MIHOMO_SECRET", "")
 PANEL_PASSWORD = os.environ.get("PANEL_PASSWORD", "")
@@ -303,145 +302,6 @@ def login_failed(ip):
     _login_fails.setdefault(ip, []).append(time.time())
 
 
-# ---------- 登录验证码（自生成，不接第三方） ----------
-# 4 位数字+大写字母，去掉易混淆的 0/O/1/I/L。字符用 5x7 点阵笔画
-# 绘制成 SVG path，绝不用 <text>（否则看源码就能读出答案）；每字符
-# 随机旋转/偏移/颜色，再加干扰线和噪点。答案只存哈希、5 分钟过期、
-# 一次性（对错都失效），token 走 HttpOnly cookie。
-CAPTCHA_CHARS = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
-CAPTCHA_TTL = 300
-_FONT_5X7 = {
-    "2": ("01110", "10001", "00001", "00010", "00100", "01000", "11111"),
-    "3": ("11110", "00001", "00001", "01110", "00001", "00001", "11110"),
-    "4": ("00010", "00110", "01010", "10010", "11111", "00010", "00010"),
-    "5": ("11111", "10000", "11110", "00001", "00001", "10001", "01110"),
-    "6": ("00110", "01000", "10000", "11110", "10001", "10001", "01110"),
-    "7": ("11111", "00001", "00010", "00100", "01000", "01000", "01000"),
-    "8": ("01110", "10001", "10001", "01110", "10001", "10001", "01110"),
-    "9": ("01110", "10001", "10001", "01111", "00001", "00010", "01100"),
-    "A": ("01110", "10001", "10001", "11111", "10001", "10001", "10001"),
-    "B": ("11110", "10001", "10001", "11110", "10001", "10001", "11110"),
-    "C": ("01110", "10001", "10000", "10000", "10000", "10001", "01110"),
-    "D": ("11100", "10010", "10001", "10001", "10001", "10010", "11100"),
-    "E": ("11111", "10000", "10000", "11110", "10000", "10000", "11111"),
-    "F": ("11111", "10000", "10000", "11110", "10000", "10000", "10000"),
-    "G": ("01110", "10001", "10000", "10111", "10001", "10001", "01111"),
-    "H": ("10001", "10001", "10001", "11111", "10001", "10001", "10001"),
-    "J": ("00111", "00010", "00010", "00010", "00010", "10010", "01100"),
-    "K": ("10001", "10010", "10100", "11000", "10100", "10010", "10001"),
-    "M": ("10001", "11011", "10101", "10101", "10001", "10001", "10001"),
-    "N": ("10001", "11001", "10101", "10011", "10001", "10001", "10001"),
-    "P": ("11110", "10001", "10001", "11110", "10000", "10000", "10000"),
-    "Q": ("01110", "10001", "10001", "10001", "10101", "10010", "01101"),
-    "R": ("11110", "10001", "10001", "11110", "10100", "10010", "10001"),
-    "S": ("01111", "10000", "10000", "01110", "00001", "00001", "11110"),
-    "T": ("11111", "00100", "00100", "00100", "00100", "00100", "00100"),
-    "U": ("10001", "10001", "10001", "10001", "10001", "10001", "01110"),
-    "V": ("10001", "10001", "10001", "10001", "10001", "01010", "00100"),
-    "W": ("10001", "10001", "10001", "10101", "10101", "10101", "01010"),
-    "X": ("10001", "01010", "00100", "00100", "00100", "01010", "10001"),
-    "Y": ("10001", "01010", "00100", "00100", "00100", "00100", "00100"),
-    "Z": ("11111", "00001", "00010", "00100", "01000", "10000", "11111"),
-}
-_CAPTCHA_COLORS = ("#e2e8f0", "#bae6fd", "#a7f3d0", "#fde68a",
-                   "#fbcfe8", "#c4b5fd", "#99f6e4")
-_captchas = {}        # token -> (答案哈希, 过期时间)
-_captcha_hits = {}    # ip -> [生成时间...]，1 分钟最多 30 次
-_captcha_lock = threading.Lock()
-_rng = random.SystemRandom()
-
-
-def _captcha_hash(code):
-    return hmac.new(SESSION_KEY, ("captcha:" + code).encode(),
-                    hashlib.sha256).hexdigest()
-
-
-def _captcha_svg(code):
-    # 132x48 画布；每字符 5x7 点阵按行合并成笔画段，端点加抖动，
-    # 整字随机旋转/偏移。背景与登录卡片同色系，深底浅字。
-    parts = ['<svg xmlns="http://www.w3.org/2000/svg" width="132" '
-             'height="48" viewBox="0 0 132 48">',
-             '<rect width="132" height="48" rx="10" '
-             'fill="rgba(8,13,25,.55)"/>']
-    for i, ch in enumerate(code):
-        cell_x = 10 + i * 30 + _rng.uniform(-2, 2)
-        cell_y = 11 + _rng.uniform(-2.5, 2.5)
-        angle = _rng.uniform(-10, 10)
-        color = _rng.choice(_CAPTCHA_COLORS)
-        scale = _rng.uniform(3.4, 3.9)
-        segs = []
-        for row_i, row in enumerate(_FONT_5X7[ch]):
-            col = 0
-            while col < 5:
-                if row[col] != "1":
-                    col += 1
-                    continue
-                start = col
-                while col < 5 and row[col] == "1":
-                    col += 1
-                x1 = start * scale + _rng.uniform(-.4, .4)
-                x2 = (col - 1) * scale + _rng.uniform(-.4, .4)
-                y = row_i * scale + _rng.uniform(-.4, .4)
-                if x2 - x1 < 1:  # 单点也画成一小段，圆头笔画才看得见
-                    x2 = x1 + 1
-                segs.append("M%.1f %.1fL%.1f %.1f" % (x1, y, x2, y))
-        dots = "".join(
-            '<circle cx="%.1f" cy="%.1f" r="2.1" fill="%s"/>' % (
-                c * scale, r * scale, color)
-            for r, row in enumerate(_FONT_5X7[ch])
-            for c, bit in enumerate(row) if bit == "1")
-        parts.append(
-            '<g transform="translate(%.1f %.1f) rotate(%.1f 8 12)">'
-            '<path d="%s" fill="none" stroke="%s" stroke-width="3.4" '
-            'stroke-linecap="round"/>%s</g>'
-            % (cell_x, cell_y, angle, "".join(segs), color, dots))
-    for _ in range(3):  # 干扰线
-        parts.append(
-            '<path d="M%.0f %.0fL%.0f %.0f" stroke="%s" '
-            'stroke-width="1" opacity=".3"/>'
-            % (_rng.uniform(0, 40), _rng.uniform(2, 46),
-               _rng.uniform(92, 132), _rng.uniform(2, 46),
-               _rng.choice(_CAPTCHA_COLORS)))
-    for _ in range(16):  # 噪点
-        parts.append('<circle cx="%.0f" cy="%.0f" r="%.1f" fill="%s" '
-                     'opacity=".5"/>'
-                     % (_rng.uniform(2, 130), _rng.uniform(2, 46),
-                        _rng.uniform(.6, 1.4), _rng.choice(_CAPTCHA_COLORS)))
-    parts.append("</svg>")
-    return "".join(parts)
-
-
-def captcha_issue(ip):
-    """生成一张验证码。返回 (token, svg)；同 IP 刷太快返回 (None, None)。"""
-    now = time.time()
-    with _captcha_lock:
-        for tok in [t for t, (_, exp) in _captchas.items() if exp < now]:
-            del _captchas[tok]
-        hits = [t for t in _captcha_hits.get(ip, []) if now - t < 60]
-        if len(hits) >= 30:
-            _captcha_hits[ip] = hits
-            return None, None
-        hits.append(now)
-        _captcha_hits[ip] = hits
-        code = "".join(secrets.choice(CAPTCHA_CHARS) for _ in range(4))
-        token = secrets.token_urlsafe(24)
-        _captchas[token] = (_captcha_hash(code), now + CAPTCHA_TTL)
-    return token, _captcha_svg(code)
-
-
-def captcha_verify(token, answer):
-    """一次性校验：无论对错 token 用过即失效；过期/缺失一律不过。"""
-    if not token or not isinstance(answer, str):
-        return False
-    with _captcha_lock:
-        rec = _captchas.pop(token, None)
-    if not rec or rec[1] < time.time():
-        return False
-    given = answer.strip().upper()
-    return bool(given) and hmac.compare_digest(
-        _captcha_hash(given), rec[0])
-
-
 class Handler(BaseHTTPRequestHandler):
     server_version = "SpeedoClash/" + VERSION
 
@@ -503,20 +363,6 @@ class Handler(BaseHTTPRequestHandler):
         proto = (self.headers.get("X-Forwarded-Proto") or "")
         return proto.split(",")[0].strip().lower() == "https"
 
-    def captcha_cookie(self, value, max_age):
-        cookie = ("sc_captcha=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax"
-                  % (value, max_age))
-        if self.is_https():
-            cookie += "; Secure"
-        return cookie
-
-    def cookie_value(self, name):
-        for part in (self.headers.get("Cookie") or "").split(";"):
-            part = part.strip()
-            if part.startswith(name + "="):
-                return part[len(name) + 1:]
-        return ""
-
     def session_cookie(self, value, max_age):
         cookie = ("sc_session=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax"
                   % (value, max_age))
@@ -543,23 +389,6 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not path.startswith("/api/"):
             return self.send_json({"error": "not found"}, 404)
-        if path == "/api/captcha":
-            if setup_required():
-                return self.send_json({"error": "尚未设置面板密码"}, 401)
-            token, svg = captcha_issue(self.client_ip())
-            if token is None:
-                return self.send_json(
-                    {"error": "验证码刷新太频繁，请稍后再试"}, 429)
-            raw = svg.encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "image/svg+xml")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Set-Cookie",
-                             self.captcha_cookie(token, CAPTCHA_TTL))
-            self.end_headers()
-            self.wfile.write(raw)
-            return
         if setup_required():
             return self.send_json({"error": "尚未设置面板密码"}, 401)
         if not self.authed():
@@ -702,10 +531,6 @@ class Handler(BaseHTTPRequestHandler):
         ip = self.client_ip()
         if login_locked(ip):
             return self.send_json({"error": "失败次数过多，请 5 分钟后再试"}, 429)
-        if not captcha_verify(self.cookie_value("sc_captcha"),
-                              body.get("captcha", "")):
-            return self.send_json(
-                {"error": "验证码不正确或已过期，请重新输入"}, 400)
         pw = str(body.get("password", ""))
         if not verify_password(pw):
             login_failed(ip)
@@ -1024,16 +849,6 @@ padding:8px;color:var(--muted);display:grid;place-items:center;border-radius:9px
 .eye:hover{color:var(--text)}.eye svg{width:19px;height:19px}
 .auth .eye{color:#8fa3c4}.auth .eye:hover{color:#eef2fb}
 .autherr{color:#fda4af;font-size:13px;min-height:18px;margin-bottom:8px}
-.captcharow{display:flex;gap:10px;align-items:stretch;margin-bottom:6px}
-.captcharow input{flex:1;min-width:0;padding:13px 14px;border:1px solid rgba(255,255,255,.14);
-border-radius:13px;background:rgba(8,13,25,.55);color:#eef2fb;font-size:16px;
-letter-spacing:3px;text-transform:uppercase;outline:none;transition:.2s}
-.captcharow input::placeholder{color:#71809c;letter-spacing:0;text-transform:none}
-.captcharow input:focus{border-color:#38bdf8;background:rgba(8,13,25,.75);
-box-shadow:0 0 0 3px rgba(56,189,248,.22)}
-.captcharow img{width:132px;height:48px;flex:none;border-radius:10px;cursor:pointer;
-border:1px solid rgba(255,255,255,.14)}
-.captchahint{color:#71809c;font-size:12px;margin:0 0 12px 2px}
 .auditmore{width:100%;margin-top:10px;padding:9px;color:var(--muted)}
 .auth .go{width:100%;padding:14px;border:none;border-radius:13px;color:#fff;
 font-weight:700;font-size:15px;margin-top:4px;cursor:pointer;
@@ -1130,9 +945,6 @@ main{margin-left:0;padding:2px 14px 110px}
     <div class="autherr" id="loginerr"></div>
     <label for="pw">面板密码</label>
     <div class="pwrow"><input id="pw" type="password" placeholder="面板密码" autocomplete="current-password"><button type="button" class="eye" data-eye="pw" aria-label="显示密码" title="显示密码"></button></div>
-    <label for="captcha">验证码</label>
-    <div class="captcharow"><input id="captcha" type="text" placeholder="验证码" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="4"><img id="captcha-img" alt="验证码" title="点击刷新验证码"></div>
-    <div class="captchahint">看不清？点击验证码图片刷新</div>
     <button class="go" id="loginbtn">登 录</button>
     <div class="dots"></div>
   </div>
@@ -1358,26 +1170,18 @@ document.querySelectorAll(".auth").forEach(sec=>{
 });
 function showSetup(){$("#app").classList.add("hidden");$("#login").classList.add("hidden");
   $("#setup").classList.remove("hidden");syncConnTimer()}
-function refreshCaptcha(){
-  $("#captcha").value="";
-  $("#captcha-img").src="/api/captcha?t="+Date.now()}
-$("#captcha-img").onclick=refreshCaptcha;
 function showLogin(){$("#app").classList.add("hidden");$("#setup").classList.add("hidden");
-  $("#login").classList.remove("hidden");refreshCaptcha();syncConnTimer()}
+  $("#login").classList.remove("hidden");syncConnTimer()}
 function showApp(){$("#login").classList.add("hidden");$("#setup").classList.add("hidden");
   $("#app").classList.remove("hidden");
   document.querySelector('#nav button[data-tab="home"]').click();loadAll()}
 async function doLogin(){
   $("#loginerr").textContent="";$("#loginerr").style.color="#fda4af";
-  if(!$("#captcha").value.trim()){
-    $("#loginerr").textContent="请输入验证码";$("#captcha").focus();return}
-  try{await api("/api/login",{password:$("#pw").value,
-      captcha:$("#captcha").value.trim()});
-    $("#pw").value="";$("#captcha").value="";showApp()}
-  catch(e){$("#loginerr").textContent=e.message;refreshCaptcha()}}
+  try{await api("/api/login",{password:$("#pw").value});
+    $("#pw").value="";showApp()}
+  catch(e){$("#loginerr").textContent=e.message}}
 $("#loginbtn").onclick=doLogin;
 $("#pw").addEventListener("keydown",e=>{if(e.key==="Enter")doLogin()});
-$("#captcha").addEventListener("keydown",e=>{if(e.key==="Enter")doLogin()});
 async function doSetup(){
   const pw=$("#setup-pw").value,pw2=$("#setup-pw2").value;
   $("#setuperr").textContent="";
