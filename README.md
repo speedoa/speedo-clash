@@ -4,6 +4,16 @@ OpenClash / Mihomo 节点管理面板。在外面用手机打开网页，就能�
 
 一个 Docker 容器，部署在任意一台能访问到 OpenClash 控制器（external-controller，默认 9090 端口）的机器上即可：家里的 NAS、软路由旁边的服务器、树莓派都可以。
 
+作者：Speedo
+
+## 界面预览
+
+![概览](docs/screenshots/overview.png)
+
+![节点](docs/screenshots/nodes.png)
+
+<p align="center"><img src="docs/screenshots/mobile.png" width="360" alt="手机端概览"> <img src="docs/screenshots/login.png" width="360" alt="登录页"></p>
+
 ## 功能
 
 - **节点**：策略组卡片，展开看全部节点，当前节点高亮，点一下切换；整组测延迟，延迟红黄绿标注，可按延迟排序。成员本身是策略组时会标「策略组」并显示它当前选的节点，点「查看」直接跳到那个组展开；组头和概览会显示最终落到的节点（如「手动选择 → 香港 01」）

@@ -4,6 +4,14 @@ OpenClash / Mihomo 节点管理面板。在外面用手机打开网页，就能�
 
 一个 Docker 容器，部署在任意一台能访问到 OpenClash 控制器（external-controller，默认 9090 端口）的机器上即可：家里的 NAS、软路由旁边的服务器、树莓派都可以。支持 amd64 / arm64。
 
+## 界面预览
+
+![概览](https://raw.githubusercontent.com/speedoa/speedo-clash/main/docs/screenshots/overview.png)
+
+![节点](https://raw.githubusercontent.com/speedoa/speedo-clash/main/docs/screenshots/nodes.png)
+
+<p align="center"><img src="https://raw.githubusercontent.com/speedoa/speedo-clash/main/docs/screenshots/mobile.png" width="360" alt="手机端概览"> <img src="https://raw.githubusercontent.com/speedoa/speedo-clash/main/docs/screenshots/login.png" width="360" alt="登录页"></p>
+
 ## 功能
 
 - **节点**：策略组卡片展开看全部节点，当前节点高亮，点一下切换；整组测延迟，延迟红黄绿标注，可按延迟排序；嵌套策略组显示最终落到的节点
