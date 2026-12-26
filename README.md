@@ -163,6 +163,24 @@ server {
 - 断开连接后，App 一般会自动重连并按当前规则/节点重新分流；断开全部时正在用的连接会短暂中断。
 - 改订阅链接、增删节点、改规则这类配置层操作不在面板范围内，仍去 OpenClash 里改。
 
+## 常见问题
+
+**拉镜像失败 / connection reset**：国内直连 Docker Hub 常被重置，需要给 Docker 配镜像加速源，或让拉镜像流量走代理（OpenClash 规则里把 `registry-1.docker.io`、`auth.docker.io`、`production.cloudflare.docker.com` 走代理）。注意个别加速源会按镜像名拦截带 clash 字样的镜像（提示「可能违反相关地区法律」），换一个加速源即可，例如：
+
+```bash
+docker pull dockerproxy.net/speedoa/speedo-clash:latest
+docker tag dockerproxy.net/speedoa/speedo-clash:latest speedoa/speedo-clash:latest
+docker compose up -d
+```
+
+**面板显示「控制器返回 HTTP 401」**：OpenClash 那边有 secret，但 `MIHOMO_SECRET` 没填或填错。OpenClash 安装时会自动生成面板密码，很多人没改过、以为没密码。在路由器上查：
+
+```bash
+uci get openclash.config.dashboard_password
+```
+
+把查到的值填进 compose 的 `MIHOMO_SECRET: "查到的值"`，然后 `docker compose up -d` 重建容器（改环境变量必须重建，光 restart 不生效）。
+
 ## 开发
 
 纯 Python 标准库，单文件 `server.py`，无第三方依赖。
